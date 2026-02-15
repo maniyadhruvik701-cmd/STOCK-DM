@@ -46,7 +46,8 @@ function initFirebase() {
                 isFirebaseConnected = true;
 
                 // Sync Listener
-                setupRealtimeListener();
+                // setupRealtimeListener(); // WAITING FOR LOGIN
+                console.log("Firebase Connected. Waiting for login to sync data...");
             })
             .catch((error) => {
                 console.error("Auth Error:", error);
@@ -60,8 +61,8 @@ function initFirebase() {
 
 // Load Session on Startup
 document.addEventListener('DOMContentLoaded', () => {
-    checkSession();
     initFirebase();
+    checkSession();
 });
 
 function checkSession() {
@@ -73,6 +74,15 @@ function checkSession() {
         mainDashboard.classList.add("active");
         mainDashboard.style.opacity = "1";
         mainDashboard.style.display = "block";
+
+        // LOGIN CONFIRMED: CONNECT DATA
+        if (dbRef) setupRealtimeListener();
+        else {
+            // Retry if connection is still establishing
+            const t = setInterval(() => {
+                if (dbRef) { setupRealtimeListener(); clearInterval(t); }
+            }, 500);
+        }
 
         if (activeTab === "Data") {
             dashboardSection.style.display = "none";
@@ -120,6 +130,11 @@ signInForm.addEventListener("submit", (e) => {
         mainDashboard.classList.add("active");
         signInForm.reset();
         signinError.innerText = "";
+
+        // LOGIN SUCCESS: CONNECT DATA
+        if (dbRef) setupRealtimeListener();
+        else setTimeout(() => { if (dbRef) setupRealtimeListener(); }, 1000);
+
         checkSession();
     } else {
         signinError.innerText = "Invalid Email or Password!";
@@ -208,7 +223,8 @@ function setupRealtimeListener() {
             // Sort
             allRowsData.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
 
-            renderTable();
+            // Sync filtered data and render
+            filterTable();
         } else {
             // Database is empty
             allRowsData = [];
@@ -241,6 +257,35 @@ function setupRealtimeListener() {
         }
     });
 }
+
+// Search Logic
+const searchInput = document.querySelector(".search-box input");
+let currentRowsData = [];
+
+searchInput.addEventListener("input", () => {
+    currentPage = 1; // Reset to page 1 on new search
+    filterTable();
+});
+
+function filterTable() {
+    const query = searchInput.value.toLowerCase().trim();
+
+    if (!query) {
+        currentRowsData = [...allRowsData];
+    } else {
+        currentRowsData = allRowsData.filter(row => {
+            // Search across meaningful fields
+            return (
+                (row.designNo && row.designNo.toLowerCase().includes(query)) ||
+                (row.vendor && row.vendor.toLowerCase().includes(query)) ||
+                (row.platform && row.platform.toLowerCase().includes(query)) ||
+                (row.date && row.date.includes(query))
+            );
+        });
+    }
+    renderTable();
+}
+
 
 function addNewRow() {
     if (!isFirebaseConnected) {
@@ -298,22 +343,28 @@ function deleteRow(id) {
 
 function renderTable() {
     excelBody.innerHTML = "";
-    const totalPages = Math.ceil(allRowsData.length / itemsPerPage) || 1;
+    const totalPages = Math.ceil(currentRowsData.length / itemsPerPage) || 1;
     if (currentPage < 1) currentPage = 1;
     if (currentPage > totalPages) currentPage = totalPages;
 
     const start = (currentPage - 1) * itemsPerPage;
-    const end = Math.min(start + itemsPerPage, allRowsData.length);
+    const end = Math.min(start + itemsPerPage, currentRowsData.length);
 
-    startIndexEl.innerText = allRowsData.length === 0 ? 0 : start + 1;
+    startIndexEl.innerText = currentRowsData.length === 0 ? 0 : start + 1;
     endIndexEl.innerText = end;
-    totalRowsEl.innerText = allRowsData.length;
+    totalRowsEl.innerText = currentRowsData.length;
 
     for (let i = start; i < end; i++) {
-        createRowElement(allRowsData[i], i + 1);
+        // Since currentRowsData is a subset/reordered, we need to pass the correct SR NO.
+        // If sorting matters, SR No should probably be (start + i - start + 1) which is (i + 1) relative to page?
+        // Let's just use the index in current list + 1 logic as before, or maybe (start + loop_index + 1)
+        // Correct logic relative to the displayed list:
+        createRowElement(currentRowsData[i], i + 1);
     }
     renderPaginationControls(totalPages);
 }
+
+
 
 function createRowElement(data, srNo) {
     const tr = document.createElement("tr");
@@ -336,6 +387,13 @@ function createRowElement(data, srNo) {
         <td><input type="number" class="cell-input" data-field="stockIn" placeholder="0" value="${val('stockIn')}"></td>
         <td><input type="number" class="cell-input" data-field="stockOut" placeholder="0" value="${val('stockOut')}"></td>
         
+        <!-- Current Stock (Auto Calculated) -->
+        <td>
+            <input type="number" class="cell-input" data-field="currentStock" placeholder="0" readonly 
+            value="${(parseInt(val('stockIn')) || 0) - (parseInt(val('stockOut')) || 0)}"
+            style="color: #e73c7e; font-weight: bold; background: rgba(231, 60, 126, 0.1);">
+        </td>
+        
          <!-- Updated Platform Column (Text Input) -->
         <td>
             <input type="text" class="cell-input" data-field="platform" placeholder="Platform" value="${val('platform')}">
@@ -352,6 +410,18 @@ function createRowElement(data, srNo) {
     const inputs = tr.querySelectorAll(".cell-input:not([type='file'])");
     inputs.forEach(input => {
         input.addEventListener("input", (e) => {
+            // Helper to update current stock
+            if (e.target.dataset.field === 'stockIn' || e.target.dataset.field === 'stockOut') {
+                const rowTR = e.target.closest('tr');
+                const inInput = rowTR.querySelector('[data-field="stockIn"]');
+                const outInput = rowTR.querySelector('[data-field="stockOut"]');
+                const currentInput = rowTR.querySelector('[data-field="currentStock"]');
+
+                const inQty = parseInt(inInput.value) || 0;
+                const outQty = parseInt(outInput.value) || 0;
+                currentInput.value = inQty - outQty;
+            }
+            // Original Update
             handleCellUpdate(data.id, e.target.dataset.field, e.target.value);
         });
     });
@@ -452,11 +522,11 @@ function addPageBtn(i) {
 }
 
 prevBtn.addEventListener("click", () => { if (currentPage > 1) { currentPage--; renderTable(); } });
-nextBtn.addEventListener("click", () => { const total = Math.ceil(allRowsData.length / itemsPerPage); if (currentPage < total) { currentPage++; renderTable(); } });
+nextBtn.addEventListener("click", () => { const total = Math.ceil(currentRowsData.length / itemsPerPage); if (currentPage < total) { currentPage++; renderTable(); } });
 
 jumpBtn.addEventListener("click", () => {
     const page = parseInt(jumpInput.value);
-    const total = Math.ceil(allRowsData.length / itemsPerPage);
+    const total = Math.ceil(currentRowsData.length / itemsPerPage);
     if (page >= 1 && page <= total) { currentPage = page; renderTable(); }
 });
 
